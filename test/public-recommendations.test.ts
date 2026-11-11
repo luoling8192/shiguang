@@ -8,6 +8,8 @@ import {
   type ReadingTransport,
   type ReadingUpdate,
 } from '../src/recommendations/service.js';
+import { ReadingPoller } from '../src/recommendations/poller.js';
+import { silentLogger } from '../src/logger.js';
 import { ReadingStore } from '../src/recommendations/store.js';
 
 const ownerId = 100;
@@ -578,6 +580,138 @@ test('revoked AI grants keep recommendation feedback but forged explain stays in
     await h.dispatch(callback(saved, 'explain'));
     assert.equal(h.store.reader(userId)?.focusedArticle, null);
     assert.deepEqual(h.paid, { understand: 0, annotate: 0, explain: 0, prepare: 0, enqueue: 0 });
+  } finally {
+    h.cleanup();
+  }
+});
+
+// Regression: public readers could neither discover recommendations nor schedule delivery.
+test('public command menu exposes recommendations and daily push settings', async () => {
+  const h = harness();
+  try {
+    await h.service.initializeCommands();
+    const menu = h.calls.find((call) => call.method === 'setMyCommands');
+    assert.ok(menu);
+    assert.deepEqual(menu.payload.scope, { type: 'all_private_chats' });
+    assert.deepEqual(
+      (menu.payload.commands as { command: string }[]).map((c) => c.command),
+      ['start', 'recommend', 'saved', 'schedule', 'help'],
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('ordinary readers can set, inspect, change and disable a persistent daily schedule', async () => {
+  const h = harness();
+  try {
+    await h.dispatch(message('/schedule 09:00'));
+    assert.match(String(h.lastMessage().text), /09:00.*北京时间/);
+    h.restart();
+    await h.dispatch(message('/schedule'));
+    assert.match(String(h.lastMessage().text), /09:00/);
+    await h.dispatch(message('/schedule 18:30'));
+    await h.dispatch(message('/schedule 25:99'));
+    assert.match(String(h.lastMessage().text), /格式/);
+    await h.dispatch(message('/schedule'));
+    assert.match(String(h.lastMessage().text), /18:30/);
+    await h.dispatch(message('/schedule off'));
+    h.restart();
+    await h.dispatch(message('/schedule'));
+    assert.match(String(h.lastMessage().text), /未开启/);
+    assert.equal(h.service.accepts(message('/schedule 09:00', 300)), true);
+    const group = message('/schedule 09:00');
+    assert.ok(group.message);
+    group.message.chat.type = 'group';
+    assert.equal(h.service.accepts(group), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('scheduled recommendations reach public readers once per day across restart without paid work', async () => {
+  const h = harness(30);
+  try {
+    // Harness starts at 20:00 UTC+8; advance to the next 09:00.
+    await h.dispatch(message('/schedule 09:00'), 0);
+    await h.service.sendDueRecommendations();
+    assert.equal(h.calls.filter((c) => c.method === 'sendMessage').length, 1);
+    h.advance(13 * 60 * 60 * 1000);
+    h.restart();
+    await h.service.sendDueRecommendations();
+    assert.equal(h.latest().articleIds.length, 5);
+    const count = h.calls.length;
+    h.restart();
+    await h.service.sendDueRecommendations();
+    assert.equal(h.calls.length, count);
+    h.advance(24 * 60 * 60 * 1000);
+    await h.service.sendDueRecommendations();
+    assert.equal(h.latest().articleIds.length, 5);
+    assert.ok(h.calls.length > count);
+    assert.deepEqual(h.paid, { understand: 0, annotate: 0, explain: 0, prepare: 0, enqueue: 0 });
+    await h.dispatch(message('/schedule off'));
+    const disabledCount = h.calls.length;
+    h.advance(24 * 60 * 60 * 1000);
+    await h.service.sendDueRecommendations();
+    assert.equal(h.calls.length, disabledCount);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('polling drives due delivery and a rejected send is not replayed after restart', async () => {
+  const h = harness();
+  try {
+    await h.dispatch(message('/schedule 09:00'), 0);
+    await h.dispatch(message('/schedule 09:00', 300), 0);
+    h.advance(13 * 60 * 60 * 1000);
+    h.rejectNextSend();
+    const poller = new ReadingPoller(h.store, { call: async () => [] }, h.service, silentLogger);
+    await poller.pollOnce();
+    h.restart();
+    const sentBefore = h.calls.length;
+    await h.service.sendDueRecommendations();
+    const sends = h.calls.slice(sentBefore).filter((c) => c.method === 'sendMessage');
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0]?.payload.chat_id, 300);
+    assert.equal(h.store.reader(userId), null);
+    assert.equal(h.latest(300).articleIds.length, 5);
+    assert.equal(h.store.schedule(userId)?.enabled, true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('readers choose multiple daily deliveries or an interval of days, with a daily default', async () => {
+  const h = harness(40);
+  try {
+    await h.dispatch(message('/schedule on'), 0);
+    assert.match(String(h.lastMessage().text), /09:00/);
+    await h.dispatch(message('/schedule 每天3次'), 0);
+    assert.equal(h.store.schedule(userId)?.times.length, 3);
+    assert.equal(h.store.schedule(userId)?.everyDays, 1);
+    await h.dispatch(message('/schedule 09:00,18:00'), 0);
+    assert.deepEqual(h.store.schedule(userId)?.times, ['09:00', '18:00']);
+    h.advance(13 * 60 * 60 * 1000);
+    await h.service.sendDueRecommendations();
+    const morning = h.latest().id;
+    h.advance(9 * 60 * 60 * 1000);
+    await h.service.sendDueRecommendations();
+    assert.notEqual(h.latest().id, morning);
+    await h.dispatch(message('/schedule 每3天'), 0);
+    assert.equal(h.store.schedule(userId)?.everyDays, 3);
+    h.advance(24 * 60 * 60 * 1000);
+    const count = h.calls.length;
+    await h.service.sendDueRecommendations();
+    assert.equal(h.calls.length, count);
+    h.advance(2 * 24 * 60 * 60 * 1000);
+    h.restart();
+    await h.service.sendDueRecommendations();
+    assert.ok(h.calls.length > count);
+    assert.equal(h.store.schedule(userId)?.everyDays, 3);
+    await h.dispatch(message('/schedule 每天0次'));
+    assert.match(String(h.lastMessage().text), /格式/);
+    assert.equal(h.store.schedule(userId)?.everyDays, 3);
   } finally {
     h.cleanup();
   }

@@ -19,13 +19,20 @@ export class ReadingPoller {
   private normalTail: Promise<void> = Promise.resolve();
   private readonly pending = new Set<Promise<void>>();
   private feedbackSync: Promise<void> | null = null;
+  private scheduledDelivery: Promise<void> | null = null;
 
   constructor(
     private readonly store: ReadingStore,
     private readonly transport: ReadingTransport,
     private readonly service: Pick<
       ReadingService,
-      'accepts' | 'isImmediate' | 'handle' | 'reportFailure' | 'syncFeedback'
+      | 'accepts'
+      | 'isImmediate'
+      | 'handle'
+      | 'reportFailure'
+      | 'syncFeedback'
+      | 'initializeCommands'
+      | 'sendDueRecommendations'
     >,
     private readonly logger: Logger,
   ) {}
@@ -40,6 +47,7 @@ export class ReadingPoller {
     await this.running;
     await this.normalTail;
     await this.feedbackSync;
+    await this.scheduledDelivery;
   }
 
   status() {
@@ -54,9 +62,11 @@ export class ReadingPoller {
     await this.poll(signal);
     await this.normalTail;
     await this.feedbackSync;
+    await this.scheduledDelivery;
   }
 
   private async poll(signal?: AbortSignal): Promise<void> {
+    this.deliverScheduled();
     this.synchronizeFeedback();
     // A saturated normal queue pauses fetching until one operation finishes.
     while (this.pending.size >= maxPendingReadingUpdates) {
@@ -125,6 +135,19 @@ export class ReadingPoller {
     this.synchronizeFeedback();
   }
 
+  private deliverScheduled(): void {
+    if (this.scheduledDelivery || this.abort.signal.aborted) return;
+    this.scheduledDelivery = this.service.sendDueRecommendations().then(
+      () => {
+        this.scheduledDelivery = null;
+      },
+      (error) => {
+        this.scheduledDelivery = null;
+        this.logger.warn('reading_scheduled_delivery_failed', { code: errorCode(error) });
+      },
+    );
+  }
+
   private synchronizeFeedback(): void {
     if (this.feedbackSync || this.abort.signal.aborted) return;
     this.feedbackSync = this.service.syncFeedback(this.abort.signal).then(
@@ -141,8 +164,17 @@ export class ReadingPoller {
 
   private async run(): Promise<void> {
     this.logger.info('reading_bot_started');
+    let commandsInitialized = false;
     while (!this.abort.signal.aborted) {
       try {
+        if (!commandsInitialized) {
+          try {
+            await this.service.initializeCommands();
+            commandsInitialized = true;
+          } catch (error) {
+            this.logger.warn('reading_command_menu_failed', { code: errorCode(error) });
+          }
+        }
         await this.poll(this.abort.signal);
       } catch (error) {
         if (this.abort.signal.aborted) break;

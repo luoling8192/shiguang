@@ -17,6 +17,7 @@ import {
 } from './model.js';
 import { type ReadingMessage, readingMessage, renderBatch } from './presentation.js';
 import { feedbackFor, recommend } from './ranking.js';
+import { nextReadingPush, parseFrequency, scheduleHelp } from './schedule.js';
 import type { StatusView } from './status.js';
 import type { ReadingStore } from './store.js';
 
@@ -51,6 +52,7 @@ const sentSchema = z.object({ message_id: z.number().int().positive() });
 type FeedbackAction = 'save' | 'like' | 'less' | 'unsave';
 const savedCommand = /^(\/saved(?:@\w+)?|\/start(?:@\w+)?\s+saved|我的收藏|收藏夹)$/;
 const recommendationCommand = /^(\/recommend(?:@\w+)?|推荐|再来(?:\s*5\s*篇)?|再来几篇|给我推荐)$/;
+const scheduleCommand = /^\/schedule(?:@\w+)?(?:\s|$)/;
 const publicCommand =
   /^(\/start(?:@\w+)?(?:\s.*)?|\/help(?:@\w+)?|帮助|\/saved(?:@\w+)?|我的收藏|收藏夹)$/;
 
@@ -102,6 +104,7 @@ export class ReadingService {
         update.message?.text?.trim() === '/id' ||
         savedCommand.test(update.message?.text?.trim() ?? '') ||
         recommendationCommand.test(update.message?.text?.trim() ?? '') ||
+        scheduleCommand.test(update.message?.text?.trim() ?? '') ||
         publicCommand.test(update.message?.text?.trim() ?? '') ||
         this.publicBatchCallback(update, from.id) !== null)
     );
@@ -176,9 +179,74 @@ export class ReadingService {
       return;
     }
     return this.serial(async () => {
+      if (text && scheduleCommand.test(text)) {
+        await this.handleSchedule(userId, text);
+        return;
+      }
       if (this.access.allowed(userId)) await this.handleAuthorized(update, userId);
       else await this.handlePublic(update, userId);
     });
+  }
+
+  async initializeCommands(): Promise<void> {
+    const commands = [
+      { command: 'start', description: '开始使用拾光' },
+      { command: 'recommend', description: '获取 5 篇推荐文章' },
+      { command: 'saved', description: '我的收藏' },
+      { command: 'schedule', description: '设置推送次数、间隔或关闭定时推送' },
+      { command: 'help', description: '使用帮助' },
+    ];
+    for (const language_code of ['', 'zh', 'en']) {
+      await this.transport.call('setMyCommands', {
+        scope: { type: 'all_private_chats' },
+        language_code,
+        commands,
+      });
+    }
+    await this.transport.call('setChatMenuButton', { menu_button: { type: 'commands' } });
+  }
+
+  async sendDueRecommendations(): Promise<void> {
+    return this.serial(async () => {
+      for (const schedule of this.store.dueSchedules(this.now())) {
+        // Claim before Telegram effects: an uncertain send must not replay after restart.
+        this.store.saveSchedule({
+          ...schedule,
+          nextAt: nextReadingPush(schedule, schedule.nextAt, this.now()),
+        });
+        const reader = this.store.reader(schedule.userId) ?? newReader(schedule.userId);
+        await this.sendRecommendations(reader);
+      }
+    });
+  }
+
+  private async handleSchedule(userId: number, text: string): Promise<void> {
+    const argument = text.replace(/^\/schedule(?:@\w+)?/, '').trim();
+    const current = this.store.schedule(userId);
+    let reply: string;
+    if (argument === 'off') {
+      if (current) this.store.saveSchedule({ ...current, enabled: false });
+      reply = '已关闭定时推送。';
+    } else if (!argument) {
+      reply = current?.enabled
+        ? `每 ${current.everyDays} 天 ${current.times.join('、')}（北京时间，UTC+8）推送推荐。`
+        : '尚未开启定时推送。';
+      reply += `\n${scheduleHelp}`;
+    } else {
+      const frequency = parseFrequency(argument);
+      if (frequency) {
+        this.store.saveSchedule({
+          userId,
+          ...frequency,
+          nextAt: nextReadingPush(frequency, this.now(), this.now()),
+          enabled: true,
+        });
+        reply = `已设置每 ${frequency.everyDays} 天 ${frequency.times.join('、')}（北京时间，UTC+8）推送推荐。发送 /schedule off 可关闭。`;
+      } else {
+        reply = `推送格式不正确。\n${scheduleHelp}`;
+      }
+    }
+    await this.send(newReader(userId), readingMessage(reply), true);
   }
 
   private publicBatchCallback(update: ReadingUpdate, userId: number) {
@@ -221,7 +289,7 @@ export class ReadingService {
       await this.send(
         reader,
         readingMessage(
-          '欢迎使用拾光。\n\n发送 /recommend 或“推荐”，从已整理的文章中为你挑选 5 篇。公开推荐每 30 秒一批，每天最多 20 批。\n发送 /saved 或“我的收藏”，查看和管理你的收藏。\n在频道或清单里点击喜欢、收藏，逐步调整你的推荐；再次点击频道按钮即可取消。\n\n推荐和收藏向所有读者开放。AI 问答、深入阅读与自然语言偏好调整由管理员按用户开通。',
+          '欢迎使用拾光。\n\n发送 /recommend 或“推荐”，从已整理的文章中为你挑选 5 篇。公开推荐每 30 秒一批，每天最多 20 批。\n发送 /saved 或“我的收藏”，查看和管理你的收藏。\n发送 /schedule 设置推送频率，可选每天几次或每几天一次，默认每天 09:00（北京时间），/schedule off 关闭。\n在频道或清单里点击喜欢、收藏，逐步调整你的推荐；再次点击频道按钮即可取消。\n\n推荐和收藏向所有读者开放。AI 问答、深入阅读与自然语言偏好调整由管理员按用户开通。',
         ),
         true,
       );
@@ -340,7 +408,7 @@ export class ReadingService {
       await this.send(
         reader,
         readingMessage(
-          `${reader.userId === this.ownerId ? '发送 /status 查看运行状态，/users 管理 AI 功能授权。\n' : ''}发送 /id 查看自己的 UID。\n发送“推荐”获取 5 篇；点编号后可批量收藏、反馈。\n发送“我的收藏”查看待读；发送“我的偏好”调整兴趣。\n回复清单说“收藏 2、4”或“聊聊第 2 篇”也可以。`,
+          `${reader.userId === this.ownerId ? '发送 /status 查看运行状态，/users 管理 AI 功能授权。\n' : ''}发送 /schedule 设置每天几次或每几天一次的推送，默认每天 09:00（北京时间），/schedule off 关闭。\n发送 /id 查看自己的 UID。\n发送“推荐”获取 5 篇；点编号后可批量收藏、反馈。\n发送“我的收藏”查看待读；发送“我的偏好”调整兴趣。\n回复清单说“收藏 2、4”或“聊聊第 2 篇”也可以。`,
         ),
       );
       return;

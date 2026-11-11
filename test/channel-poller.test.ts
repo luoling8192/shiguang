@@ -66,6 +66,8 @@ function harness(
     },
   };
   const service = {
+    initializeCommands: async () => {},
+    sendDueRecommendations: async () => {},
     accepts: () => true,
     isImmediate: (candidate: ReadingUpdate) => candidate.callback_query !== undefined,
     handle: (candidate: ReadingUpdate) => handle(candidate, store),
@@ -291,6 +293,54 @@ test('pollOnce drains normal work and reports failures without breaking followin
     assert.equal(h.store.offset, 4);
   } finally {
     await h.poller.stop();
+    h.cleanup();
+  }
+});
+
+test('menu registration failure does not stop updates and retries on the next poll', async () => {
+  const handled: number[] = [];
+  const h = harness([[update(1)], [update(2)]], async (item) => {
+    handled.push(item.update_id);
+  });
+  let attempts = 0;
+  const service = {
+    initializeCommands: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('Telegram menu unavailable');
+    },
+    sendDueRecommendations: async () => {},
+    accepts: () => true,
+    isImmediate: () => false,
+    handle: async (item: ReadingUpdate) => {
+      handled.push(item.update_id);
+    },
+    reportFailure: async () => {},
+    syncFeedback: async () => {},
+  };
+  const poller = new ReadingPoller(
+    h.store,
+    {
+      call: async (_method, _payload, signal) => {
+        if (h.requests.length < 2) {
+          h.requests.push({});
+          return [update(h.requests.length)];
+        }
+        assert.ok(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('Stopped')), { once: true });
+        });
+      },
+    },
+    service,
+    silentLogger,
+  );
+  try {
+    poller.start();
+    await turn();
+    assert.deepEqual(handled, [1, 2]);
+    assert.equal(attempts, 2);
+  } finally {
+    await poller.stop();
     h.cleanup();
   }
 });

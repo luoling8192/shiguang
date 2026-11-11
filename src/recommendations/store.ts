@@ -13,6 +13,7 @@ import {
   readerSchema,
   readingArticleSchema,
 } from './model.js';
+import { readingScheduleSchema, type ReadingSchedule } from './schedule.js';
 
 const rowSchema = z.object({ data: z.string() });
 const identifierSchema = z.number().int().positive().safe();
@@ -71,6 +72,23 @@ export class ReadingStore {
         "DELETE FROM reading_state WHERE substr(key,1,?)=? AND json_extract(data,'$.expiresAt') <= ?",
       )
       .run(prefix.length, prefix, now);
+  }
+
+  schedule(userId: number): ReadingSchedule | null {
+    return this.get(`schedule:${userId}`, readingScheduleSchema);
+  }
+
+  saveSchedule(schedule: ReadingSchedule): void {
+    this.put(`schedule:${schedule.userId}`, readingScheduleSchema.parse(schedule));
+  }
+
+  dueSchedules(now: number): ReadingSchedule[] {
+    return this.db
+      .prepare(
+        "SELECT data FROM reading_state WHERE key LIKE 'schedule:%' AND json_extract(data,'$.enabled') = 1 AND json_extract(data,'$.nextAt') <= ? ORDER BY key LIMIT 25",
+      )
+      .all(now)
+      .map((row) => readingScheduleSchema.parse(JSON.parse(rowSchema.parse(row).data)));
   }
 
   reader(userId: number): Reader | null {

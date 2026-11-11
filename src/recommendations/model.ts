@@ -69,11 +69,7 @@ export type Batch = z.infer<typeof batchSchema>;
 export function newReader(userId: number): Reader {
   return {
     userId,
-    interests: [
-      { name: '架构', query: 'software architecture', weight: 3 },
-      { name: '初创', query: 'startup lessons', weight: 3 },
-      { name: '工程经验', query: 'engineering postmortem', weight: 3 },
-    ],
+    interests: [],
     feedback: {},
     seen: [],
     latestBatch: null,

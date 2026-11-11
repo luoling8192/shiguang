@@ -10,6 +10,7 @@ import type { LinkStore } from '../reader-api/links.js';
 import { ReadingLimits } from './limits.js';
 import {
   type Batch,
+  interestSchema,
   newReader,
   type Reader,
   type ReadingArticle,
@@ -52,6 +53,7 @@ const sentSchema = z.object({ message_id: z.number().int().positive() });
 type FeedbackAction = 'save' | 'like' | 'less' | 'unsave';
 const savedCommand = /^(\/saved(?:@\w+)?|\/start(?:@\w+)?\s+saved|我的收藏|收藏夹)$/;
 const recommendationCommand = /^(\/recommend(?:@\w+)?|推荐|再来(?:\s*5\s*篇)?|再来几篇|给我推荐)$/;
+const preferencesCommand = /^(?:\/preferences(?:@\w+)?(?:\s|$)|我的偏好$|调整方向$)/;
 const scheduleCommand = /^\/schedule(?:@\w+)?(?:\s|$)/;
 const publicCommand =
   /^(\/start(?:@\w+)?(?:\s.*)?|\/help(?:@\w+)?|帮助|\/saved(?:@\w+)?|我的收藏|收藏夹)$/;
@@ -105,6 +107,7 @@ export class ReadingService {
         savedCommand.test(update.message?.text?.trim() ?? '') ||
         recommendationCommand.test(update.message?.text?.trim() ?? '') ||
         scheduleCommand.test(update.message?.text?.trim() ?? '') ||
+        preferencesCommand.test(update.message?.text?.trim() ?? '') ||
         publicCommand.test(update.message?.text?.trim() ?? '') ||
         this.publicBatchCallback(update, from.id) !== null)
     );
@@ -179,6 +182,10 @@ export class ReadingService {
       return;
     }
     return this.serial(async () => {
+      if (text && preferencesCommand.test(text)) {
+        await this.handlePreferences(userId, text);
+        return;
+      }
       if (text && scheduleCommand.test(text)) {
         await this.handleSchedule(userId, text);
         return;
@@ -193,6 +200,7 @@ export class ReadingService {
       { command: 'start', description: '开始使用拾光' },
       { command: 'recommend', description: '获取 5 篇推荐文章' },
       { command: 'saved', description: '我的收藏' },
+      { command: 'preferences', description: '查看、设置或清空阅读兴趣' },
       { command: 'schedule', description: '设置推送次数、间隔或关闭定时推送' },
       { command: 'help', description: '使用帮助' },
     ];
@@ -218,6 +226,37 @@ export class ReadingService {
         await this.sendRecommendations(reader);
       }
     });
+  }
+
+  private async handlePreferences(userId: number, text: string): Promise<void> {
+    const reader = this.store.reader(userId) ?? newReader(userId);
+    const argument = text.startsWith('/preferences')
+      ? text.replace(/^\/preferences(?:@\w+)?/, '').trim()
+      : '';
+    if (argument) {
+      const interests =
+        argument === 'clear' || argument === '清空'
+          ? []
+          : [...new Set(argument.split(/[,，、\n]+/).map((name) => name.trim()))].map((name) => ({
+              name,
+              query: name,
+              weight: 3,
+            }));
+      const parsed = z.array(interestSchema).max(8).safeParse(interests);
+      if (!parsed.success) {
+        await this.send(
+          reader,
+          readingMessage(
+            '最多设置 8 个兴趣，每个最多 30 字。格式：/preferences 数据库, AI；清空：/preferences clear。',
+          ),
+          true,
+        );
+        return;
+      }
+      reader.interests = parsed.data;
+      this.store.saveReader(reader);
+    }
+    await this.showPreferences(reader);
   }
 
   private async handleSchedule(userId: number, text: string): Promise<void> {
@@ -252,7 +291,7 @@ export class ReadingService {
   private publicBatchCallback(update: ReadingUpdate, userId: number) {
     const callback = update.callback_query;
     const match = callback?.data?.match(
-      /^r:([a-f0-9]{12}):(select(?::[1-5])|clear|save|like|less|unsave|undo|saved|more|next|prev)$/,
+      /^r:([a-f0-9]{12}):(select(?::[1-5])|clear|save|like|less|unsave|undo|saved|more|preferences|next|prev)$/,
     );
     if (!match || !callback?.message) return null;
     const batch = this.store.batch(match[1] ?? '');
@@ -289,7 +328,7 @@ export class ReadingService {
       await this.send(
         reader,
         readingMessage(
-          '欢迎使用拾光。\n\n发送 /recommend 或“推荐”，从已整理的文章中为你挑选 5 篇。公开推荐每 30 秒一批，每天最多 20 批。\n发送 /saved 或“我的收藏”，查看和管理你的收藏。\n发送 /schedule 设置推送频率，可选每天几次或每几天一次，默认每天 09:00（北京时间），/schedule off 关闭。\n在频道或清单里点击喜欢、收藏，逐步调整你的推荐；再次点击频道按钮即可取消。\n\n推荐和收藏向所有读者开放。AI 问答、深入阅读与自然语言偏好调整由管理员按用户开通。',
+          '欢迎使用拾光。\n\n发送 /recommend 或“推荐”，从已整理的文章中为你挑选 5 篇。公开推荐每 30 秒一批，每天最多 20 批。\n发送 /saved 或“我的收藏”，查看和管理你的收藏。\n发送 /schedule 设置推送频率，可选每天几次或每几天一次，默认每天 09:00（北京时间），/schedule off 关闭。\n在频道或清单里点击喜欢、收藏，逐步调整你的推荐；再次点击频道按钮即可取消。\n\n推荐和收藏向所有读者开放。发送 /preferences 查看或修改兴趣，不预设兴趣。AI 问答、深入阅读与自然语言偏好调整由管理员按用户开通。',
         ),
         true,
       );
@@ -398,10 +437,6 @@ export class ReadingService {
         return;
       }
       await this.sendRecommendations(reader);
-      return;
-    }
-    if (/^(\/preferences|我的偏好|调整方向)$/.test(text)) {
-      await this.showPreferences(reader);
       return;
     }
     if (/^(\/help(?:@\w+)?|帮助)$/.test(text)) {
@@ -522,7 +557,7 @@ export class ReadingService {
     action: string,
     number: number | null,
   ): Promise<void> {
-    if (!this.access.allowed(reader.userId) && ['preferences', 'explain'].includes(action)) return;
+    if (!this.access.allowed(reader.userId) && action === 'explain') return;
     if (action === 'select' && number !== null) {
       const id = batch.articleIds[number - 1];
       if (!id) return;
@@ -797,8 +832,9 @@ export class ReadingService {
     await this.send(
       reader,
       readingMessage(
-        `<b>你的阅读偏好</b>\n${escapeHtml(list || '尚未设置')}\n\n直接告诉我想怎么改，例如“更偏数据库和工程复盘，少推荐融资新闻”。\n收藏是较弱的兴趣信号，“多推荐类似”影响更大。`,
+        `<b>你的阅读偏好</b>\n${escapeHtml(list || '尚未设置')}\n\n发送 /preferences 数据库, AI 设置兴趣（替换当前列表），/preferences clear 清空。最多 8 个，每个最多 30 字。\n收藏是较弱的兴趣信号，“多推荐类似”影响更大。`,
       ),
+      true,
     );
   }
 

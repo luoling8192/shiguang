@@ -57,9 +57,9 @@ function actions(message: ReadingMessage): string[] {
 
 test('public recommendations offer another batch and personal saved list without AI controls', () => {
   const message = renderBatch(batch(), newReader(200), articles, true, false);
-  assert.deepEqual(actions(message), ['select:1', 'select:2', 'more', 'saved']);
+  assert.deepEqual(actions(message), ['select:1', 'select:2', 'more', 'preferences', 'saved']);
   assert.match(message.text, /为你挑了 2 篇/);
-  assert.doesNotMatch(message.text, /聊聊|调整方向/);
+  assert.doesNotMatch(message.text, /聊聊/);
 });
 
 test('public article selection supports personal feedback and undo while AI access is revoked', () => {

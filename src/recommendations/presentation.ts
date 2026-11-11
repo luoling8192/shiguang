@@ -71,10 +71,7 @@ export function renderBatch(
     rows.push([...(batch.page > 0 ? [button('上一页', 'prev')] : []), button('下一页', 'next')]);
     if (recommendationsEnabled) rows.push([button('给我推荐', 'more')]);
   } else {
-    rows.push([
-      button('再来 5 篇', 'more'),
-      ...(aiEnabled ? [button('调整方向', 'preferences')] : []),
-    ]);
+    rows.push([button('再来 5 篇', 'more'), button('调整兴趣', 'preferences')]);
     rows.push([button('我的收藏', 'saved')]);
   }
   if (batch.undo.length) rows.push([button('撤销上次操作', 'undo')]);

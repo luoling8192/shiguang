@@ -224,10 +224,7 @@ test('revoked AI grants stop automatic deep-page delivery while public feedback 
     await service.handle(callback(batch, 'select:1'));
     assert.equal(h.calls.length, before + 2);
     assert.equal(h.calls.at(-1)?.method, 'editMessageText');
-    assert.doesNotMatch(
-      JSON.stringify(h.calls.at(-1)?.payload.reply_markup),
-      /explain|preferences/,
-    );
+    assert.doesNotMatch(JSON.stringify(h.calls.at(-1)?.payload.reply_markup), /explain/);
   } finally {
     h.cleanup();
   }
@@ -328,7 +325,7 @@ test('all private readers get five existing readable articles with isolated dete
         ),
       );
     assert.equal(h.lastMessage().chat_id, userId);
-    assert.equal(actions(h.lastMessage()).includes('preferences'), false);
+    assert.equal(actions(h.lastMessage()).includes('preferences'), true);
     assert.equal(actions(h.lastMessage()).includes('more'), true);
 
     assert.equal(h.service.accepts(message('推荐', 300)), true);
@@ -399,19 +396,12 @@ test('public commands and callbacks cannot open AI, manage access, impersonate u
     await h.dispatch(callback(batch, 'select:1'));
     const before = h.calls.length;
     const reader = h.store.reader(userId);
-    for (const text of [
-      '/preferences',
-      '我喜欢数据库',
-      '聊聊第 1 篇',
-      '/users',
-      '/allow 300',
-      '/status',
-    ]) {
+    for (const text of ['我喜欢数据库', '聊聊第 1 篇', '/users', '/allow 300', '/status']) {
       const update = message(text);
       assert.equal(h.service.accepts(update), false, text);
       await h.dispatch(update);
     }
-    for (const action of ['explain', 'preferences']) {
+    for (const action of ['explain']) {
       const update = callback(batch, action);
       assert.equal(h.service.accepts(update), false, action);
       await h.dispatch(update);
@@ -595,7 +585,7 @@ test('public command menu exposes recommendations and daily push settings', asyn
     assert.deepEqual(menu.payload.scope, { type: 'all_private_chats' });
     assert.deepEqual(
       (menu.payload.commands as { command: string }[]).map((c) => c.command),
-      ['start', 'recommend', 'saved', 'schedule', 'help'],
+      ['start', 'recommend', 'saved', 'preferences', 'schedule', 'help'],
     );
   } finally {
     h.cleanup();
@@ -712,6 +702,47 @@ test('readers choose multiple daily deliveries or an interval of days, with a da
     await h.dispatch(message('/schedule 每天0次'));
     assert.match(String(h.lastMessage().text), /格式/);
     assert.equal(h.store.schedule(userId)?.everyDays, 3);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// Regression: forced defaults and AI-only gates prevented readers from choosing interests.
+test('new readers have no assigned interests', () => {
+  assert.deepEqual(newReader(userId).interests, []);
+});
+
+test('public readers can inspect, replace and clear interests without AI access or paid calls', async () => {
+  const h = harness();
+  try {
+    await h.dispatch(message('/preferences'));
+    assert.match(String(h.lastMessage().text), /尚未设置/);
+    await h.dispatch(message('/preferences 数据库, 编程语言'));
+    assert.deepEqual(h.store.reader(userId)?.interests, [
+      { name: '数据库', query: '数据库', weight: 3 },
+      { name: '编程语言', query: '编程语言', weight: 3 },
+    ]);
+    h.restart();
+    await h.dispatch(message('/preferences@shiguangbot 数据库'));
+    const interests = h.store.reader(userId)?.interests;
+    assert.deepEqual(interests, [{ name: '数据库', query: '数据库', weight: 3 }]);
+    await h.dispatch(message(`/preferences ${'a'.repeat(31)}`));
+    assert.match(String(h.lastMessage().text), /最多|格式/);
+    assert.deepEqual(h.store.reader(userId)?.interests, interests);
+    await h.dispatch(message('/recommend'));
+    assert.equal(h.latest().articleIds[0], 6);
+    const reader = h.store.reader(userId);
+    await h.dispatch(callback(h.latest(), 'preferences'));
+    assert.match(String(h.lastMessage().text), /数据库/);
+    await h.dispatch(message('/preferences clear'));
+    assert.deepEqual(h.store.reader(userId)?.interests, []);
+    assert.deepEqual(h.store.reader(userId)?.seen, reader?.seen);
+    assert.equal(h.store.reader(300), null);
+    assert.deepEqual(h.paid, { understand: 0, annotate: 0, explain: 0, prepare: 0, enqueue: 0 });
+    const group = message('/preferences 数据库');
+    assert.ok(group.message);
+    group.message.chat.type = 'group';
+    assert.equal(h.service.accepts(group), false);
   } finally {
     h.cleanup();
   }

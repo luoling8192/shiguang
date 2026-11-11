@@ -277,11 +277,11 @@ test('public access rejects model/admin actions, foreign batches and private ide
     await h.service.handle(message('/saved'));
     const batch = h.latest();
     const before = h.calls.length;
-    for (const text of ['/preferences', '我喜欢数据库', '/users', '/status', '/allow 200']) {
+    for (const text of ['我喜欢数据库', '/users', '/status', '/allow 200']) {
       assert.equal(h.service.accepts(message(text)), false, text);
       await h.service.handle(message(text));
     }
-    for (const action of ['explain', 'preferences']) {
+    for (const action of ['explain']) {
       const update = callback(batch, action);
       assert.equal(h.service.accepts(update), false, action);
       await h.service.handle(update);

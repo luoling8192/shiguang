@@ -31,7 +31,10 @@ const config = readConfig();
 const repository = new SqlitePublicationRepository(config.DATA_DIR);
 const http = new FetchJsonHttpClient();
 const hackerNews = new HackerNewsClient(http);
-const articleExtractor = new ArticleExtractor(jsonLogger, config.FIRECRAWL_API_KEY);
+const articleExtractor = new ArticleExtractor(
+  jsonLogger,
+  [config.FIRECRAWL_API_KEY, config.FIRECRAWL_API_KEYS ?? ''].join(','),
+);
 const summarizer = new OpenRouterSummarizer(config, http, jsonLogger);
 const telegraph = new TelegraphClient(config, http);
 const readingStore = config.TELEGRAM_OWNER_ID ? new ReadingStore(config.DATA_DIR) : null;
@@ -103,6 +106,7 @@ const server = createAdminServer({
   service,
   logger: jsonLogger,
   stopping: () => stopping,
+  firecrawlStatus: () => articleExtractor.keyPoolStatus(),
   readingStatus: () => ({
     ...(readingPoller?.status() ?? { enabled: false }),
     bound: config.TELEGRAM_OWNER_ID

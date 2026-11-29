@@ -18,7 +18,11 @@ export const configSchema = z.object({
     .optional(),
   READING_ARCHIVE_TARGET: positiveInteger(300),
   OPENROUTER_API_KEY: z.string().min(20),
-  FIRECRAWL_API_KEY: z.string().trim().min(1),
+  FIRECRAWL_API_KEY: z
+    .string()
+    .trim()
+    .refine((value) => value.split(/[\s,]+/).some(Boolean), 'At least one Firecrawl API key'),
+  FIRECRAWL_API_KEYS: z.string().optional(),
   OPENROUTER_MODEL: z.string().default('google/gemini-2.5-flash'),
   OPENROUTER_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(1_000).max(64_000).default(12_000),
   TELEGRAPH_ACCESS_TOKEN: z.string().min(10),

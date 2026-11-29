@@ -1,11 +1,20 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { DigestService } from './application/digest-service.js';
-import { errorCode, errorStatus } from './errors.js';
+import { z } from 'zod';
+import type { DigestService, RecoverArticlesOptions } from './application/digest-service.js';
+import { ApplicationError, errorCode, errorStatus } from './errors.js';
 import type { Logger } from './logger.js';
 import { renderTelegramMessage, renderTelegraphPage } from './presentation.js';
 import type { ReaderApi } from './reader-api/router.js';
 import type { FeedbackCounts } from './recommendations/store.js';
+
+const MAX_ADMIN_BODY_BYTES = 64_000;
+const recoverRequestSchema = z.object({
+  storyIds: z.array(z.number().int().positive().safe()).max(200).optional(),
+  limit: z.number().int().positive().max(200).optional(),
+  failureCodes: z.array(z.string().trim().min(1)).max(50).optional(),
+  includePermanent: z.boolean().optional(),
+});
 
 interface AdminServerOptions {
   adminToken: string;
@@ -14,6 +23,7 @@ interface AdminServerOptions {
   startedAt?: string;
   stopping?: () => boolean;
   readingStatus?: () => unknown;
+  firecrawlStatus?: () => unknown;
   channelFeedbackEnabled?: boolean;
   channelFeedbackCounts?: (storyId: number) => FeedbackCounts;
   bindChannelPreview?: (storyId: number, messageId: number) => void;
@@ -81,6 +91,7 @@ export function createAdminServer(options: AdminServerOptions): Server {
         options.logger,
         options.channelFeedbackEnabled === true,
         options.channelFeedbackCounts,
+        options.firecrawlStatus,
       );
     } catch (error) {
       const code = errorCode(error);
@@ -99,6 +110,7 @@ async function routeAdminRequest(
   logger: Logger,
   channelFeedbackEnabled: boolean,
   channelFeedbackCounts: ((storyId: number) => FeedbackCounts) | undefined,
+  firecrawlStatus: (() => unknown) | undefined,
 ): Promise<void> {
   if (url.pathname === '/admin/status' && request.method === 'GET') {
     respondJson(response, 200, {
@@ -107,6 +119,7 @@ async function routeAdminRequest(
       busy: service.isRunning,
       currentWork: service.currentWork(),
       lastCycle: service.lastCycle(),
+      ...(firecrawlStatus ? { firecrawlKeys: firecrawlStatus() } : {}),
       publications: service.publications().map((publication) => ({
         id: publication.id,
         state: publication.state,
@@ -157,8 +170,25 @@ async function routeAdminRequest(
     respondJson(response, 202, { accepted: true });
     return;
   }
+  if (url.pathname === '/admin/recover') {
+    if (service.isRunning) {
+      respondJson(response, 409, { error: 'worker_busy' });
+      return;
+    }
+    const recoverOptions = await parseRecoverRequest(request, url);
+    const storyIds = service.previewRecoveryTargets(recoverOptions);
+    if (storyIds.length === 0) {
+      respondJson(response, 200, { accepted: false, queued: 0, storyIds: [] });
+      return;
+    }
+    void service.recoverUnavailableArticles(recoverOptions).catch((error) => {
+      logger.error('manual_recovery_failed', { code: errorCode(error) });
+    });
+    respondJson(response, 202, { accepted: true, queued: storyIds.length, storyIds });
+    return;
+  }
 
-  const match = url.pathname.match(/^\/admin\/(preview|publish)\/(\d+)$/);
+  const match = url.pathname.match(/^\/admin\/(preview|publish|recover)\/(\d+)$/);
   if (!match) {
     respondJson(response, 404, { error: 'Not found' });
     return;
@@ -167,6 +197,12 @@ async function routeAdminRequest(
   const id = Number(match[2]);
   if (!Number.isSafeInteger(id) || id <= 0) {
     respondJson(response, 400, { error: 'invalid_story_id' });
+    return;
+  }
+
+  if (match[1] === 'recover') {
+    const outcome = await service.recoverArticle(id);
+    respondJson(response, 200, outcome);
     return;
   }
 
@@ -192,6 +228,62 @@ async function routeAdminRequest(
     page: publication.page,
     messageId: publication.messageId,
   });
+}
+
+async function parseRecoverRequest(
+  request: IncomingMessage,
+  url: URL,
+): Promise<RecoverArticlesOptions> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    size += buffer.length;
+    if (size > MAX_ADMIN_BODY_BYTES) {
+      throw new ApplicationError('invalid_request', 400, 'Request body too large');
+    }
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  let parsedBody: z.infer<typeof recoverRequestSchema> = {};
+  if (raw) {
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      throw new ApplicationError('invalid_request', 400, 'Invalid JSON body');
+    }
+    const result = recoverRequestSchema.safeParse(json);
+    if (!result.success) {
+      throw new ApplicationError('invalid_request', 400, 'Invalid recovery parameters');
+    }
+    parsedBody = result.data;
+  }
+
+  const options: RecoverArticlesOptions = {};
+  if (parsedBody.storyIds) options.storyIds = parsedBody.storyIds;
+  if (parsedBody.limit !== undefined) options.limit = parsedBody.limit;
+  else if (url.searchParams.has('limit')) {
+    const limit = Number(url.searchParams.get('limit'));
+    if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 200) {
+      throw new ApplicationError('invalid_request', 400, 'Invalid limit parameter');
+    }
+    options.limit = limit;
+  }
+  if (parsedBody.failureCodes) options.failureCodes = parsedBody.failureCodes;
+  else if (url.searchParams.has('code')) {
+    const codes = url.searchParams
+      .getAll('code')
+      .map((value) => value.trim())
+      .filter(Boolean);
+    if (codes.length > 0) options.failureCodes = codes;
+  }
+  if (parsedBody.includePermanent !== undefined) {
+    options.includePermanent = parsedBody.includePermanent;
+  } else if (url.searchParams.get('includePermanent') === 'true') {
+    options.includePermanent = true;
+  }
+  return options;
 }
 
 function authorized(request: IncomingMessage, adminToken: string): boolean {

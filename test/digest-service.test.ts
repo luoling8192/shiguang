@@ -628,3 +628,48 @@ test('discussion refresh cannot bypass the backoff for a pending source-recovery
     harness.cleanup();
   }
 });
+
+test('automatic article recovery stops after max attempts and skips permanent failure codes', async () => {
+  const fetched: number[] = [];
+  const harness = createHarness({
+    getTopStories: async () => [],
+    extractArticle: async (item) => {
+      fetched.push(item.id);
+      if (item.id === 10) {
+        return {
+          text: '',
+          source: 'unavailable',
+          readingMinutes: null,
+          failureCode: 'firecrawl_http_403',
+        };
+      }
+      return {
+        text: '',
+        source: 'unavailable',
+        readingMinutes: null,
+        failureCode: 'firecrawl_http_402',
+      };
+    },
+  });
+  try {
+    harness.repository.savePublication(publicationWithoutArticle(10, harness.runtime.now()));
+    harness.repository.savePublication(publicationWithoutArticle(11, harness.runtime.now()));
+
+    for (let round = 0; round < 8; round++) {
+      await harness.service.runCycle();
+      harness.runtime.advance(7 * 3_600_000);
+    }
+
+    // Story 10 fails with permanent 403 -> fetched once, then skipped automatically
+    assert.equal(fetched.filter((id) => id === 10).length, 1);
+    // Story 11 fails with transient 402 -> capped at 5 automatic attempts
+    assert.equal(fetched.filter((id) => id === 11).length, 5);
+
+    // Manual recovery can still re-trigger exhausted story 11 while skipping permanent 10 by default
+    const manual = await harness.service.recoverUnavailableArticles();
+    assert.equal(manual.attempted, 1);
+    assert.deepEqual(manual.results, [{ id: 11, status: 'failed', code: 'firecrawl_http_402' }]);
+  } finally {
+    harness.cleanup();
+  }
+});

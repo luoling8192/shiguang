@@ -328,3 +328,81 @@ test('long source text is capped for summarization and truncation is explicit in
   assert.equal(event?.truncated, true);
   assert.equal(event?.sourceCharacters, text.length);
 });
+
+test('multiple Firecrawl keys load balance round-robin and fail over with per-key backoff', async () => {
+  let now = 0;
+  const usedAuth: string[] = [];
+  const events: unknown[] = [];
+  const extractor = new ArticleExtractor(
+    {
+      ...silentLogger,
+      warn: (event, fields) => events.push({ event, ...fields }),
+    },
+    'fc-key-one, fc-key-two',
+    async (_input, init) => {
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      usedAuth.push(auth);
+      if (auth === 'Bearer fc-key-one' && usedAuth.length === 3) {
+        return new Response('Payment required', { status: 402 });
+      }
+      return page();
+    },
+    { now: () => now },
+  );
+
+  // Round-robin across key 1 and key 2
+  assert.equal((await extractor.extract({ ...story, id: 1 })).source, 'article');
+  assert.equal((await extractor.extract({ ...story, id: 2 })).source, 'article');
+  assert.deepEqual(usedAuth, ['Bearer fc-key-one', 'Bearer fc-key-two']);
+
+  // Key 1 hits 402 -> immediately fails over to Key 2 and succeeds
+  assert.equal((await extractor.extract({ ...story, id: 3 })).source, 'article');
+  assert.deepEqual(usedAuth, [
+    'Bearer fc-key-one',
+    'Bearer fc-key-two',
+    'Bearer fc-key-one',
+    'Bearer fc-key-two',
+  ]);
+
+  // While Key 1 is in 30m backoff, requests stay on Key 2
+  now = 10 * 60_000;
+  assert.equal((await extractor.extract({ ...story, id: 4 })).source, 'article');
+  assert.equal(usedAuth[usedAuth.length - 1], 'Bearer fc-key-two');
+  assert.equal(extractor.keyPoolStatus()[0]?.available, false);
+  assert.equal(extractor.keyPoolStatus()[1]?.available, true);
+
+  // After 30m backoff expires, Key 1 re-enters rotation
+  now = 30 * 60_000;
+  assert.equal((await extractor.extract({ ...story, id: 5 })).source, 'article');
+  assert.equal(usedAuth[usedAuth.length - 1], 'Bearer fc-key-one');
+
+  // Logs never expose raw API keys or response bodies
+  const logs = JSON.stringify(events);
+  assert.match(logs, /firecrawl_key_backoff/);
+  assert.doesNotMatch(logs, /fc-key-one|fc-key-two|Payment required/);
+});
+
+test('all Firecrawl keys in cooldown short-circuit without calling the network', async () => {
+  let now = 0;
+  let calls = 0;
+  const extractor = new ArticleExtractor(
+    silentLogger,
+    ['fc-a', 'fc-b'],
+    async () => {
+      calls += 1;
+      return new Response('', { status: 402 });
+    },
+    { now: () => now },
+  );
+
+  assert.equal((await extractor.extract(story)).failureCode, 'firecrawl_http_402');
+  assert.equal(calls, 2);
+
+  now = 60_000;
+  assert.equal((await extractor.extract({ ...story, id: 2 })).failureCode, 'firecrawl_http_402');
+  assert.equal(calls, 2);
+
+  now = 30 * 60_000;
+  assert.equal((await extractor.extract({ ...story, id: 3 })).failureCode, 'firecrawl_http_402');
+  assert.equal(calls, 4);
+});

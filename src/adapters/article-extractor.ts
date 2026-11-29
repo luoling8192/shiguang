@@ -19,6 +19,32 @@ const MAX_SUMMARY_CHARACTERS = 45_000;
 const MIN_ARTICLE_CHARACTERS = 200;
 const FIRECRAWL_URL = 'https://api.firecrawl.dev/v2/scrape';
 const MAX_ARTICLE_IMAGES = 8;
+const RATE_LIMIT_BASE_BACKOFF_MS = 60_000;
+const RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
+const QUOTA_BASE_BACKOFF_MS = 30 * 60_000;
+const QUOTA_MAX_BACKOFF_MS = 6 * 3_600_000;
+const AUTH_BACKOFF_MS = 6 * 3_600_000;
+
+interface FirecrawlKeySlot {
+  readonly index: number;
+  readonly key: string;
+  cooldownUntil: number;
+  cooldownStatus: 401 | 402 | 429 | null;
+  consecutiveFailures: number;
+}
+
+export function parseFirecrawlApiKeys(input: string | readonly string[]): string[] {
+  const raw = typeof input === 'string' ? input.split(/[\s,]+/) : input;
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    keys.push(trimmed);
+  }
+  return keys;
+}
 
 interface ScrapedArticle {
   text: string;
@@ -83,14 +109,36 @@ const publicNetworkDispatcher = new Agent({
 });
 
 export class ArticleExtractor {
-  private retryAt = 0;
+  private readonly keySlots: FirecrawlKeySlot[];
+  private nextKeyIndex = 0;
 
   constructor(
     private readonly logger: Logger,
-    private readonly apiKey: string,
+    apiKey: string | readonly string[],
     private readonly fetcher: Fetcher = undiciFetch,
     private readonly runtime: ExtractionRuntime = { now: Date.now },
-  ) {}
+  ) {
+    const keys = parseFirecrawlApiKeys(apiKey);
+    if (keys.length === 0) throw new Error('At least one Firecrawl API key is required');
+    this.keySlots = keys.map((key, index) => ({
+      index,
+      key,
+      cooldownUntil: 0,
+      cooldownStatus: null,
+      consecutiveFailures: 0,
+    }));
+  }
+
+  keyPoolStatus() {
+    const now = this.runtime.now();
+    return this.keySlots.map((slot) => ({
+      slot: slot.index,
+      available: slot.cooldownUntil <= now,
+      cooldownUntil: slot.cooldownUntil > now ? slot.cooldownUntil : null,
+      cooldownStatus: slot.cooldownUntil > now ? slot.cooldownStatus : null,
+      consecutiveFailures: slot.consecutiveFailures,
+    }));
+  }
 
   async extract(story: HackerNewsItem): Promise<Article> {
     if (!story.url) {
@@ -144,70 +192,139 @@ export class ArticleExtractor {
   }
 
   private async scrape(url: URL, storyId: number): Promise<ScrapedArticle> {
-    if (this.retryAt > this.runtime.now()) {
-      throw new RemoteHttpError(
-        'firecrawl',
-        429,
-        Math.ceil((this.retryAt - this.runtime.now()) / 1000),
-      );
-    }
-    const response = await this.fetcher(FIRECRAWL_URL, {
-      dispatcher: publicNetworkDispatcher,
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(75_000),
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
-      body: JSON.stringify({
-        url: url.href,
-        formats: ['markdown', 'html'],
-        onlyMainContent: true,
-        proxy: 'auto',
-        waitFor: 1_500,
-        maxAge: 0,
-        timeout: 60_000,
-      }),
-    });
-    this.logger.info('article_fetch_response', {
-      storyId,
-      method: 'firecrawl',
-      status: response.status,
-      contentType: response.headers.get('content-type'),
-    });
-    if (!response.ok) {
-      const retryAfter = retryAfterSeconds(response, this.runtime.now());
-      await response.body?.cancel();
-      if (response.status === 429)
-        this.retryAt = Math.max(this.retryAt, this.runtime.now() + (retryAfter ?? 60) * 1000);
-      throw new RemoteHttpError('firecrawl', response.status, retryAfter);
-    }
-    const raw = await readLimitedBody(response, MAX_DOWNLOAD_BYTES);
-    const result = z
-      .object({
-        success: z.literal(true),
-        data: z.object({
-          markdown: z.string(),
-          html: z.string().optional(),
-          metadata: z.object({
-            statusCode: z.number().int(),
-            title: z.string().optional(),
-            ogImage: z.unknown().optional(),
-            sourceURL: z.unknown().optional(),
-          }),
+    const tried = new Set<number>();
+    let lastKeyError: RemoteHttpError | null = null;
+
+    while (tried.size < this.keySlots.length) {
+      const now = this.runtime.now();
+      const slot = this.selectAvailableSlot(now, tried);
+      if (!slot) break;
+      tried.add(slot.index);
+
+      const response = await this.fetcher(FIRECRAWL_URL, {
+        dispatcher: publicNetworkDispatcher,
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(75_000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${slot.key}` },
+        body: JSON.stringify({
+          url: url.href,
+          formats: ['markdown', 'html'],
+          onlyMainContent: true,
+          proxy: 'auto',
+          waitFor: 1_500,
+          maxAge: 0,
+          timeout: 60_000,
         }),
-      })
-      .parse(JSON.parse(raw.toString('utf8')));
-    const status = result.data.metadata.statusCode;
-    if ((status < 200 || status >= 300) && status !== 304)
-      throw new RemoteHttpError('article', status);
-    validateArticleText(result.data.markdown, result.data.metadata.title);
-    const text = withoutReutersFooter(withoutMediumResponses(result.data.markdown), url);
-    validateArticleText(text, result.data.metadata.title);
-    const baseUrl = publicImageUrl(result.data.metadata.sourceURL, url) ?? url.href;
-    return {
-      text,
-      media: extractMedia(result.data.html ?? '', new URL(baseUrl), result.data.metadata.ogImage),
-    };
+      });
+      this.logger.info('article_fetch_response', {
+        storyId,
+        method: 'firecrawl',
+        keySlot: slot.index,
+        status: response.status,
+        contentType: response.headers.get('content-type'),
+      });
+      if (!response.ok) {
+        const retryAfter = retryAfterSeconds(response, this.runtime.now());
+        await response.body?.cancel();
+        if (response.status === 429 || response.status === 402 || response.status === 401) {
+          const status = response.status;
+          const nowAfter = this.runtime.now();
+          slot.consecutiveFailures += 1;
+          const delayMs = keyBackoffMs(status, slot.consecutiveFailures, retryAfter);
+          slot.cooldownUntil = Math.max(slot.cooldownUntil, nowAfter + delayMs);
+          slot.cooldownStatus = status;
+          const slotRetryAfter = Math.max(1, Math.ceil((slot.cooldownUntil - nowAfter) / 1000));
+          lastKeyError = new RemoteHttpError('firecrawl', status, retryAfter ?? slotRetryAfter);
+          this.logger.warn('firecrawl_key_backoff', {
+            storyId,
+            keySlot: slot.index,
+            status,
+            retryAfterSeconds: slotRetryAfter,
+            availableKeys: this.availableKeyCount(nowAfter),
+          });
+          continue;
+        }
+        throw new RemoteHttpError('firecrawl', response.status, retryAfter);
+      }
+
+      slot.consecutiveFailures = 0;
+      slot.cooldownUntil = 0;
+      slot.cooldownStatus = null;
+
+      const raw = await readLimitedBody(response, MAX_DOWNLOAD_BYTES);
+      const result = z
+        .object({
+          success: z.literal(true),
+          data: z.object({
+            markdown: z.string(),
+            html: z.string().optional(),
+            metadata: z.object({
+              statusCode: z.number().int(),
+              title: z.string().optional(),
+              ogImage: z.unknown().optional(),
+              sourceURL: z.unknown().optional(),
+            }),
+          }),
+        })
+        .parse(JSON.parse(raw.toString('utf8')));
+      const status = result.data.metadata.statusCode;
+      if ((status < 200 || status >= 300) && status !== 304)
+        throw new RemoteHttpError('article', status);
+      validateArticleText(result.data.markdown, result.data.metadata.title);
+      const text = withoutReutersFooter(withoutMediumResponses(result.data.markdown), url);
+      validateArticleText(text, result.data.metadata.title);
+      const baseUrl = publicImageUrl(result.data.metadata.sourceURL, url) ?? url.href;
+      return {
+        text,
+        media: extractMedia(result.data.html ?? '', new URL(baseUrl), result.data.metadata.ogImage),
+      };
+    }
+
+    const now = this.runtime.now();
+    const earliest = this.keySlots.reduce((best, slot) =>
+      slot.cooldownUntil < best.cooldownUntil ? slot : best,
+    );
+    const remainingSeconds = Math.max(1, Math.ceil((earliest.cooldownUntil - now) / 1000));
+    if (lastKeyError) {
+      throw new RemoteHttpError('firecrawl', lastKeyError.status, remainingSeconds);
+    }
+    throw new RemoteHttpError('firecrawl', earliest.cooldownStatus ?? 429, remainingSeconds);
   }
+
+  private selectAvailableSlot(now: number, tried: ReadonlySet<number>): FirecrawlKeySlot | null {
+    for (let offset = 0; offset < this.keySlots.length; offset++) {
+      const index = (this.nextKeyIndex + offset) % this.keySlots.length;
+      const slot = this.keySlots[index];
+      if (!slot || tried.has(slot.index) || slot.cooldownUntil > now) continue;
+      this.nextKeyIndex = (slot.index + 1) % this.keySlots.length;
+      return slot;
+    }
+    return null;
+  }
+
+  private availableKeyCount(now: number): number {
+    return this.keySlots.filter((slot) => slot.cooldownUntil <= now).length;
+  }
+}
+
+function keyBackoffMs(
+  status: 401 | 402 | 429,
+  consecutiveFailures: number,
+  retryAfterSecondsValue?: number,
+): number {
+  if (status === 401) return AUTH_BACKOFF_MS;
+  if (retryAfterSecondsValue !== undefined) return retryAfterSecondsValue * 1000;
+  if (status === 402) {
+    return Math.min(
+      QUOTA_MAX_BACKOFF_MS,
+      QUOTA_BASE_BACKOFF_MS * 2 ** Math.min(consecutiveFailures - 1, 4),
+    );
+  }
+  return Math.min(
+    RATE_LIMIT_MAX_BACKOFF_MS,
+    RATE_LIMIT_BASE_BACKOFF_MS * 2 ** Math.min(consecutiveFailures - 1, 4),
+  );
 }
 
 function retryAfterSeconds(

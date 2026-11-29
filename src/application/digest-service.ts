@@ -40,7 +40,14 @@ const DISCUSSION_SETTLE_INTERVAL_MS = 12 * 3_600_000;
 const DISCUSSION_GROWTH_RATIO = 0.2;
 const TAG_EXAMPLE_LIMIT = 2;
 const ARTICLE_RECOVERY_LIMIT = 3;
+const ARTICLE_RECOVERY_MAX_ATTEMPTS = 5;
 const ARTICLE_RECOVERY_RETRY_MS = 600_000;
+const PERMANENT_ARTICLE_FAILURE_CODES = new Set([
+  'firecrawl_http_403',
+  'article_http_404',
+  'article_http_410',
+  'unsafe_article_url',
+]);
 const articleRecoverySchema = z.object({
   attempts: z.number().int().nonnegative(),
   lastAttempt: z.number().nonnegative(),
@@ -49,6 +56,30 @@ const articleRecoverySchema = z.object({
   lastError: z.string().nullable().default(null),
 });
 type ArticleRecovery = z.infer<typeof articleRecoverySchema>;
+
+export interface RecoverArticlesOptions {
+  storyIds?: readonly number[];
+  limit?: number;
+  failureCodes?: readonly string[];
+  includePermanent?: boolean;
+}
+
+export interface ArticleRecoveryOutcome {
+  id: number;
+  status: 'updated' | 'failed';
+  code?: string;
+}
+
+export interface ArticleRecoveryRunResult {
+  attempted: number;
+  updated: number;
+  failed: number;
+  results: ArticleRecoveryOutcome[];
+}
+
+function isPermanentArticleFailure(code: string | null | undefined): boolean {
+  return typeof code === 'string' && PERMANENT_ARTICLE_FAILURE_CODES.has(code);
+}
 
 function recoveryKey(id: number): string {
   return `article_recovery:${id}`;
@@ -153,6 +184,63 @@ export class DigestService {
           phase: publication.draft.article.source === 'unavailable' ? 'source' : 'message',
         },
       ];
+    });
+  }
+
+  previewRecoveryTargets(options: RecoverArticlesOptions = {}): number[] {
+    return this.selectManualRecoveryCandidates(options).map(({ publication }) => publication.id);
+  }
+
+  async recoverArticle(id: number): Promise<ArticleRecoveryOutcome> {
+    return this.runExclusive(async () => {
+      const publication = this.repository.getPublication(id);
+      if (!publication) throw new StoryNotFoundError();
+      if (
+        publication.state !== 'published' ||
+        !publication.page ||
+        publication.messageId === null
+      ) {
+        throw new PublicationConflictError('Only published articles can be recovered');
+      }
+      const stored = this.repository.getSetting(recoveryKey(publication.id));
+      if (publication.draft.article.source !== 'unavailable' && !stored) {
+        throw new PublicationConflictError('Article does not require recovery');
+      }
+      const state = stored
+        ? articleRecoverySchema.parse(JSON.parse(stored))
+        : { attempts: 0, lastAttempt: 0, nextRetry: 0, article: null, lastError: null };
+      return this.recoverCandidate(publication, state, { resetAttempts: true });
+    });
+  }
+
+  async recoverUnavailableArticles(
+    options: RecoverArticlesOptions = {},
+  ): Promise<ArticleRecoveryRunResult> {
+    return this.runExclusive(async () => {
+      const candidates = this.selectManualRecoveryCandidates(options);
+      const results: ArticleRecoveryOutcome[] = [];
+      let updated = 0;
+      let failed = 0;
+
+      for (const { publication, state } of candidates) {
+        const outcome = await this.recoverCandidate(publication, state, { resetAttempts: true });
+        results.push(outcome);
+        if (outcome.status === 'updated') updated += 1;
+        else failed += 1;
+      }
+
+      const summary: ArticleRecoveryRunResult = {
+        attempted: candidates.length,
+        updated,
+        failed,
+        results,
+      };
+      this.logger.info('manual_recovery_finished', {
+        attempted: summary.attempted,
+        updated: summary.updated,
+        failed: summary.failed,
+      });
+      return summary;
     });
   }
 
@@ -393,6 +481,53 @@ export class DigestService {
     return published;
   }
 
+  private selectManualRecoveryCandidates(
+    options: RecoverArticlesOptions,
+  ): { publication: Publication; state: ArticleRecovery }[] {
+    const requestedIds = options.storyIds ? new Set(options.storyIds) : null;
+    const requestedCodes = options.failureCodes ? new Set(options.failureCodes) : null;
+    const includePermanent = options.includePermanent === true || requestedIds !== null;
+    const candidates: { publication: Publication; state: ArticleRecovery }[] = [];
+
+    for (const publication of this.repository.listPublications()) {
+      if (publication.state !== 'published' || !publication.page || publication.messageId === null)
+        continue;
+      if (requestedIds && !requestedIds.has(publication.id)) continue;
+      const stored = this.repository.getSetting(recoveryKey(publication.id));
+      if (publication.draft.article.source !== 'unavailable' && !stored) continue;
+      const state = stored
+        ? articleRecoverySchema.parse(JSON.parse(stored))
+        : { attempts: 0, lastAttempt: 0, nextRetry: 0, article: null, lastError: null };
+      const failureCode = state.lastError ?? publication.draft.article.failureCode ?? null;
+      if (requestedCodes && (!failureCode || !requestedCodes.has(failureCode))) continue;
+      if (
+        !includePermanent &&
+        publication.draft.article.source === 'unavailable' &&
+        isPermanentArticleFailure(failureCode)
+      ) {
+        continue;
+      }
+      candidates.push({ publication, state });
+    }
+
+    if (options.storyIds) {
+      const order = new Map(options.storyIds.map((id, index) => [id, index]));
+      candidates.sort(
+        (left, right) =>
+          (order.get(left.publication.id) ?? Number.MAX_SAFE_INTEGER) -
+          (order.get(right.publication.id) ?? Number.MAX_SAFE_INTEGER),
+      );
+    } else {
+      candidates.sort(
+        (left, right) =>
+          (right.publication.publishedAt ?? 0) - (left.publication.publishedAt ?? 0) ||
+          right.publication.id - left.publication.id,
+      );
+    }
+
+    return options.limit ? candidates.slice(0, options.limit) : candidates;
+  }
+
   private async recoverArticles(): Promise<{
     updated: number;
     failed: number;
@@ -411,6 +546,11 @@ export class DigestService {
         : { attempts: 0, lastAttempt: 0, nextRetry: 0, article: null, lastError: null };
       // An unfinished Telegram edit must retain this independent recovery backoff.
       if (publication.draft.article.source !== 'unavailable') result.handled.add(publication.id);
+      if (publication.draft.article.source === 'unavailable') {
+        const failureCode = state.lastError ?? publication.draft.article.failureCode ?? null;
+        if (state.attempts >= ARTICLE_RECOVERY_MAX_ATTEMPTS) continue;
+        if (isPermanentArticleFailure(failureCode)) continue;
+      }
       if (state.nextRetry <= now) candidates.push({ publication, state });
     }
     candidates.sort(
@@ -433,79 +573,90 @@ export class DigestService {
     }
 
     for (const { publication, state: previous } of selected) {
-      this.work = { stage: '恢复缺失正文', storyId: publication.id };
       result.handled.add(publication.id);
-      const attempts = previous.attempts + 1;
-      let state: ArticleRecovery = {
-        ...previous,
-        attempts,
-        lastAttempt: this.runtime.now(),
-        nextRetry:
-          this.runtime.now() +
-          Math.min(6 * 3_600_000, ARTICLE_RECOVERY_RETRY_MS * 2 ** Math.min(attempts - 1, 6)),
-      };
-      // Persist before remote work so an interrupted worker also respects backoff.
-      this.repository.setSetting(recoveryKey(publication.id), JSON.stringify(state));
-      let phase = 'extract';
-      try {
-        let current = publication;
-        if (current.draft.article.source === 'unavailable') {
-          const article =
-            state.article ?? (await this.dependencies.extractArticle(current.draft.story));
-          if (article.source === 'unavailable')
-            throw new ApplicationError(
-              article.failureCode ?? 'article_recovery_unavailable',
-              502,
-              'Article remains unavailable',
-            );
-          state = { ...state, article };
-          this.repository.setSetting(recoveryKey(publication.id), JSON.stringify(state));
-          phase = 'summarize';
-          const draft = await this.dependencies.summarize(
-            current.draft.story,
-            article,
-            current.draft.comments,
-            this.tagCatalog(),
-          );
-          phase = 'save_page';
-          const page = await this.dependencies.savePage(draft, current.page);
-          current = { ...current, draft, page, updatedAt: this.runtime.now() };
-          this.repository.savePublication(current);
-        }
-        const page = current.page;
-        const messageId = current.messageId;
-        if (!page || messageId === null)
-          throw new Error('Published delivery identifiers are missing');
-        phase = 'edit_message';
-        const messageHash = telegramMessageHash(
-          current.draft,
-          page.url,
-          this.config.TELEGRAM_OWNER_ID !== undefined,
-        );
-        if (messageHash !== current.messageHash) {
-          await this.dependencies.editMessage(current.draft, page, messageId);
-          this.repository.savePublication({ ...current, messageHash });
-        }
-        this.repository.setSetting(recoveryKey(publication.id), '');
-        this.repository.clearFailure(publication.id);
-        result.updated += 1;
-        this.logger.info('article_recovered', { storyId: publication.id, attempts });
-      } catch (error) {
-        this.repository.setSetting(
-          recoveryKey(publication.id),
-          JSON.stringify({ ...state, lastError: errorCode(error) }),
-        );
-        result.failed += 1;
-        this.logger.warn('article_recovery_failed', {
-          storyId: publication.id,
-          phase,
-          code: errorCode(error),
-          attempts,
-          nextRetry: state.nextRetry,
-        });
-      }
+      const outcome = await this.recoverCandidate(publication, previous);
+      if (outcome.status === 'updated') result.updated += 1;
+      else result.failed += 1;
     }
     return result;
+  }
+
+  private async recoverCandidate(
+    publication: Publication,
+    previous: ArticleRecovery,
+    options: { resetAttempts?: boolean } = {},
+  ): Promise<ArticleRecoveryOutcome> {
+    this.work = { stage: '恢复缺失正文', storyId: publication.id };
+    const attempts = options.resetAttempts ? 1 : previous.attempts + 1;
+    let state: ArticleRecovery = {
+      ...previous,
+      attempts,
+      lastAttempt: this.runtime.now(),
+      nextRetry:
+        this.runtime.now() +
+        Math.min(6 * 3_600_000, ARTICLE_RECOVERY_RETRY_MS * 2 ** Math.min(attempts - 1, 6)),
+    };
+    // Persist before remote work so an interrupted worker also respects backoff.
+    this.repository.setSetting(recoveryKey(publication.id), JSON.stringify(state));
+    let phase = 'extract';
+    try {
+      let current = publication;
+      if (current.draft.article.source === 'unavailable') {
+        const article =
+          state.article ?? (await this.dependencies.extractArticle(current.draft.story));
+        if (article.source === 'unavailable')
+          throw new ApplicationError(
+            article.failureCode ?? 'article_recovery_unavailable',
+            502,
+            'Article remains unavailable',
+          );
+        state = { ...state, article };
+        this.repository.setSetting(recoveryKey(publication.id), JSON.stringify(state));
+        phase = 'summarize';
+        const draft = await this.dependencies.summarize(
+          current.draft.story,
+          article,
+          current.draft.comments,
+          this.tagCatalog(),
+        );
+        phase = 'save_page';
+        const page = await this.dependencies.savePage(draft, current.page);
+        current = { ...current, draft, page, updatedAt: this.runtime.now() };
+        this.repository.savePublication(current);
+      }
+      const page = current.page;
+      const messageId = current.messageId;
+      if (!page || messageId === null)
+        throw new Error('Published delivery identifiers are missing');
+      phase = 'edit_message';
+      const messageHash = telegramMessageHash(
+        current.draft,
+        page.url,
+        this.config.TELEGRAM_OWNER_ID !== undefined,
+      );
+      if (messageHash !== current.messageHash) {
+        await this.dependencies.editMessage(current.draft, page, messageId);
+        this.repository.savePublication({ ...current, messageHash });
+      }
+      this.repository.setSetting(recoveryKey(publication.id), '');
+      this.repository.clearFailure(publication.id);
+      this.logger.info('article_recovered', { storyId: publication.id, attempts });
+      return { id: publication.id, status: 'updated' };
+    } catch (error) {
+      const code = errorCode(error);
+      this.repository.setSetting(
+        recoveryKey(publication.id),
+        JSON.stringify({ ...state, lastError: code }),
+      );
+      this.logger.warn('article_recovery_failed', {
+        storyId: publication.id,
+        phase,
+        code,
+        attempts,
+        nextRetry: state.nextRetry,
+      });
+      return { id: publication.id, status: 'failed', code };
+    }
   }
 
   private async refresh(publication: Publication, story: HackerNewsItem): Promise<void> {
